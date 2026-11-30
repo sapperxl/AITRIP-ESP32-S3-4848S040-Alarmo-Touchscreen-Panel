@@ -1,0 +1,17 @@
+# Secrets - never commit
+secrets.yaml
+
+# ESPHome build output and caches
+.esphome/
+.pioenvs/
+.piolibdeps/
+.pio/
+build/
+*.bin
+*.elf
+
+# Editor / OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
