@@ -2,7 +2,7 @@
 
 A 4" touchscreen keypad for arming and disarming [Alarmo](https://github.com/nielsfaber/alarmo) in Home Assistant, built with ESPHome and LVGL on the AITRIP / Guition **ESP32-S3-4848S040** smart panel.
 
-<!-- Add a photo of a mounted panel here -->
+<img src="IMG_20261129_223853_294.jpg" alt="Alarmo wall panel" width="400">
 
 ## Features
 
