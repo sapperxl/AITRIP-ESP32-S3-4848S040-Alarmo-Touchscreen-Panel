@@ -1,0 +1,17 @@
+# Rear door Alarmo panel
+# Shared settings live in common/alarm-panel-base.yaml.
+
+substitutions:
+  name: alarm-panel-2
+  friendly_name: Rear Door Alarm Panel
+
+packages:
+  panel: !include common/alarm-panel-base.yaml
+
+api:
+  encryption:
+    key: !secret rear_door_panel_api_key
+
+wifi:
+  ap:
+    password: !secret rear_door_panel_ap_password

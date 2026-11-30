@@ -1,0 +1,568 @@
+# Shared config for the Alarmo wall panels.
+# Hardware: AITRIP / Guition ESP32-S3-4848S040 (4" 480x480, ST7701S + GT911, 16MB flash, 8MB PSRAM)
+# Built for ESPHome 2026.11.x
+#
+# Don't install this file directly. Each panel has its own file in the repo root
+# (alarm-panel.yaml, alarm-panel-2.yaml) that sets its name and secrets and includes this one.
+
+# Defaults; a panel's own file can override any of these.
+substitutions:
+  alarm_entity: alarm_control_panel.alarmo
+  code_max_length: "8"
+  code_clear_after: 30s
+  # 270 = USB socket facing down, 0 = USB socket on the right
+  display_rotation: "270"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    priority: -100
+    then:
+      - script.execute: show_code
+      - script.execute: refresh_status
+
+esp32:
+  variant: esp32s3
+  flash_size: 16MB
+  cpu_frequency: 240MHz
+  framework:
+    type: esp-idf
+    advanced:
+      # Keeps the RGB panel from drifting/flickering while flash is busy (Wi-Fi, OTA)
+      execute_from_psram: true
+      # This board's flash chip is a Boya; naming it saves IRAM
+      flash_chip: boya
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  # The board's USB-C port goes through a CH340 serial chip to UART0
+  hardware_uart: UART0
+
+# The encryption key is set in each panel's own file (from secrets.yaml)
+api:
+  on_client_connected:
+    - script.execute: refresh_status
+  on_client_disconnected:
+    - lvgl.obj.update:
+        id: status_box
+        bg_color: 0x616161
+    - lvgl.label.update:
+        id: status_label
+        text: "Offline"
+    - lvgl.label.update:
+        id: msg_label
+        text: "No connection to Home Assistant"
+
+ota:
+  - platform: esphome
+    encryption: {} # reuses the panel's API encryption key
+    on_begin: # prevents screen flicker during updates
+      - light.turn_off: display_backlight
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${friendly_name} Fallback"
+    # password is set in each panel's own file (from secrets.yaml)
+
+captive_portal:
+
+# ---------------------------------------------------------------------------
+# Hardware
+# ---------------------------------------------------------------------------
+
+spi:
+  - id: lcd_spi
+    clk_pin: GPIO48
+    mosi_pin: GPIO47
+
+i2c:
+  - id: touch_bus
+    sda: GPIO19
+    scl:
+      number: GPIO45
+      ignore_strapping_warning: true
+
+# Uses the st7701s driver with the ESPHome devices-page settings for this board.
+# The mipi_rgb "GUITION-4848S040" preset leaves some of these panels black
+# (esphome/esphome#13569).
+display:
+  - platform: st7701s
+    id: panel_display
+    spi_id: lcd_spi
+    dimensions:
+      width: 480
+      height: 480
+    spi_mode: MODE3
+    data_rate: 2MHz
+    color_order: RGB
+    invert_colors: false
+    cs_pin: 39
+    de_pin: 18
+    hsync_pin: 16
+    vsync_pin: 17
+    pclk_pin: 21
+    pclk_frequency: 12MHz
+    pclk_inverted: false
+    hsync_pulse_width: 8
+    hsync_front_porch: 10
+    hsync_back_porch: 20
+    vsync_pulse_width: 8
+    vsync_front_porch: 10
+    vsync_back_porch: 10
+    update_interval: never
+    auto_clear_enabled: false
+    init_sequence:
+      - 1
+      - [0xFF, 0x77, 0x01, 0x00, 0x00, 0x10] # CMD2_BKSEL_BK0
+      - [0xCD, 0x00] # disable MDT flag
+    data_pins:
+      red: [11, 12, 13, 14, 0]
+      green: [8, 20, 3, 46, 9, 10]
+      blue: [4, 5, 6, 7, 15]
+
+touchscreen:
+  - platform: gt911
+    id: panel_touch
+    display: panel_display
+    on_release:
+      # First touch on a sleeping screen only wakes it; it doesn't press a key
+      - if:
+          condition: lvgl.is_paused
+          then:
+            - script.execute: wake_screen
+
+# On the AITRIP version of this board the backlight only lights with a plain
+# on/off signal on GPIO38; PWM dimming (ledc) leaves the screen dark.
+output:
+  - platform: gpio
+    id: backlight_output
+    pin: GPIO38
+
+light:
+  - platform: binary
+    id: display_backlight
+    name: Backlight
+    output: backlight_output
+    restore_mode: ALWAYS_ON
+
+# ---------------------------------------------------------------------------
+# Home Assistant
+# ---------------------------------------------------------------------------
+
+text_sensor:
+  - platform: homeassistant
+    id: alarm_state
+    entity_id: ${alarm_entity}
+    internal: true
+    on_value:
+      - script.execute: refresh_status
+      - script.execute: wake_screen
+
+number:
+  - platform: template
+    id: screen_timeout
+    name: Screen timeout
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: s
+    min_value: 10
+    max_value: 600
+    step: 10
+    initial_value: 60
+    restore_value: true
+    optimistic: true
+    mode: box
+
+globals:
+  - id: entered_code
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: state_before
+    type: std::string
+    restore_value: false
+    initial_value: '""'
+  - id: last_wake
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+# Turns the screen off when nobody has touched it for the timeout, but never
+# before Home Assistant has connected, during an exit or entry delay, or while
+# the alarm is going off.
+interval:
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            and:
+              - not:
+                  lvgl.is_paused:
+              - lvgl.is_idle:
+                  timeout: !lambda "return id(screen_timeout).state * 1000;"
+              - lambda: |-
+                  const std::string &s = id(alarm_state).state;
+                  // Stay on until Home Assistant has sent the alarm state at least once
+                  bool never_connected = s.empty();
+                  bool alert = s == "arming" || s == "pending" || s == "triggered";
+                  bool recently_woken = millis() - id(last_wake) < id(screen_timeout).state * 1000;
+                  return !never_connected && !alert && !recently_woken;
+          then:
+            - lambda: "id(entered_code).clear();"
+            - script.execute: show_code
+            - light.turn_off: display_backlight
+            - lvgl.pause:
+
+# ---------------------------------------------------------------------------
+# Logic
+# ---------------------------------------------------------------------------
+
+script:
+  - id: wake_screen
+    then:
+      - lambda: "id(last_wake) = millis();"
+      - if:
+          condition: lvgl.is_paused
+          then:
+            - lvgl.resume:
+            - lvgl.widget.redraw:
+      - light.turn_on: display_backlight
+
+  # Shows the entered code as dots, or a prompt when nothing is entered
+  - id: show_code
+    then:
+      - if:
+          condition:
+            lambda: "return id(entered_code).empty();"
+          then:
+            - lvgl.label.update:
+                id: code_label
+                text: "Enter code"
+                text_color: 0x78909C
+          else:
+            - lvgl.label.update:
+                id: code_label
+                text_color: 0xFFFFFF
+                text: !lambda |-
+                  std::string dots;
+                  for (size_t i = 0; i < id(entered_code).size(); i++) {
+                    if (i) dots += "  ";
+                    dots += "•";
+                  }
+                  return dots;
+
+  # Forgets a half-typed code after a while
+  - id: code_timeout
+    mode: restart
+    then:
+      - delay: ${code_clear_after}
+      - lambda: "id(entered_code).clear();"
+      - script.execute: show_code
+
+  - id: press_key
+    parameters:
+      key: string
+    then:
+      - lambda: |-
+          std::string &code = id(entered_code);
+          if (key == "C") {
+            code.clear();
+          } else if (key == "<") {
+            if (!code.empty()) code.pop_back();
+          } else if (code.size() < ${code_max_length}) {
+            code += key;
+          }
+      - script.execute: show_code
+      - script.execute: code_timeout
+
+  # command is arm_home, arm_away or disarm
+  - id: send_alarm_command
+    parameters:
+      command: string
+    then:
+      - if:
+          condition:
+            lambda: "return id(entered_code).empty();"
+          then:
+            - lvgl.label.update:
+                id: msg_label
+                text: "Enter your code first"
+          else:
+            - lambda: "id(state_before) = id(alarm_state).state;"
+            - homeassistant.action:
+                action: !lambda 'return "alarm_control_panel.alarm_" + command;'
+                data:
+                  entity_id: ${alarm_entity}
+                  code: !lambda "return id(entered_code);"
+            - lambda: "id(entered_code).clear();"
+            - script.stop: code_timeout
+            - script.execute: show_code
+            - script.execute: check_command
+
+  # If Alarmo hasn't changed state a few seconds after a command, say so
+  - id: check_command
+    mode: restart
+    then:
+      - lvgl.label.update:
+          id: msg_label
+          text: "Sending..."
+      - delay: 4s
+      - if:
+          condition:
+            lambda: "return id(alarm_state).state == id(state_before);"
+          then:
+            - lvgl.label.update:
+                id: msg_label
+                text: "Not accepted - check code or open doors"
+            - delay: 5s
+            - script.execute: refresh_status
+
+  # Colors, text and buttons for the current Alarmo state
+  - id: refresh_status
+    then:
+      - lvgl.obj.update:
+          id: status_box
+          bg_color: !lambda |-
+            const std::string &s = id(alarm_state).state;
+            if (s == "disarmed") return lv_color_hex(0x2E7D32);
+            if (s == "armed_home") return lv_color_hex(0xE65100);
+            if (s == "armed_away" || s == "armed_night" || s == "armed_vacation" || s == "armed_custom_bypass")
+              return lv_color_hex(0xC62828);
+            if (s == "arming") return lv_color_hex(0xF9A825);
+            if (s == "pending") return lv_color_hex(0xFF6F00);
+            if (s == "triggered") return lv_color_hex(0xB71C1C);
+            return lv_color_hex(0x616161);
+      - lvgl.label.update:
+          id: status_label
+          text: !lambda |-
+            const std::string &s = id(alarm_state).state;
+            if (s == "disarmed") return std::string("Disarmed");
+            if (s == "armed_home") return std::string("Armed Home");
+            if (s == "armed_away") return std::string("Armed Away");
+            if (s == "armed_night") return std::string("Armed Night");
+            if (s == "armed_vacation") return std::string("Armed Vacation");
+            if (s == "armed_custom_bypass") return std::string("Armed");
+            if (s == "arming") return std::string("Arming");
+            if (s == "pending") return std::string("Entry Delay");
+            if (s == "triggered") return std::string("ALARM!");
+            if (s.empty()) return std::string("Connecting...");
+            return std::string("Unavailable");
+      - lvgl.label.update:
+          id: msg_label
+          text: !lambda |-
+            const std::string &s = id(alarm_state).state;
+            if (s == "disarmed") return std::string("Enter code, then Home or Away");
+            if (s == "arming") return std::string("Exit delay - leave now");
+            if (s == "pending") return std::string("Enter code to disarm");
+            if (s == "triggered") return std::string("Enter code to disarm");
+            if (s.rfind("armed_", 0) == 0) return std::string("Enter code to disarm");
+            if (s.empty()) return std::string("");
+            return std::string("Check Alarmo in Home Assistant");
+      # Disarmed: show Home + Away. Armed, arming, entry delay or triggered: show Disarm.
+      # Anything else (unknown/unavailable): show all three.
+      - if:
+          condition:
+            lambda: 'return id(alarm_state).state == "disarmed";'
+          then:
+            - lvgl.widget.show: [btn_home, btn_away]
+            - lvgl.widget.hide: btn_disarm
+          else:
+            - if:
+                condition:
+                  lambda: |-
+                    const std::string &s = id(alarm_state).state;
+                    return s.rfind("armed_", 0) == 0 || s == "arming" || s == "pending" || s == "triggered";
+                then:
+                  - lvgl.widget.hide: [btn_home, btn_away]
+                  - lvgl.widget.show: btn_disarm
+                else:
+                  - lvgl.widget.show: [btn_home, btn_away, btn_disarm]
+
+# ---------------------------------------------------------------------------
+# Screen
+# ---------------------------------------------------------------------------
+
+lvgl:
+  displays: panel_display
+  touchscreens: panel_touch
+  # Set by display_rotation. LVGL rotates the touch input to match.
+  rotation: ${display_rotation}
+  theme:
+    button:
+      text_color: 0xFFFFFF
+      radius: 14
+      border_width: 0
+      shadow_width: 0
+  pages:
+    - id: main_page
+      bg_color: 0x101418
+      scrollable: false
+      widgets:
+        # Status banner
+        - obj:
+            id: status_box
+            x: 0
+            y: 0
+            width: 480
+            height: 100
+            radius: 0
+            border_width: 0
+            pad_all: 0
+            bg_color: 0x616161
+            scrollable: false
+            widgets:
+              - label:
+                  id: status_label
+                  align: TOP_MID
+                  y: 12
+                  text: "Connecting..."
+                  text_font: montserrat_36
+                  text_color: 0xFFFFFF
+              - label:
+                  id: msg_label
+                  align: BOTTOM_MID
+                  y: -12
+                  text: ""
+                  text_font: montserrat_20
+                  text_color: 0xFFFFFF
+
+        # Entered code (dots)
+        - label:
+            id: code_label
+            x: 0
+            y: 112
+            width: 480
+            text_align: CENTER
+            text: "Enter code"
+            text_font: montserrat_32
+            text_color: 0x78909C
+
+        # Keypad
+        - buttonmatrix:
+            id: keypad
+            x: 60
+            y: 160
+            width: 360
+            height: 232
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 2
+            pad_row: 8
+            pad_column: 12
+            items:
+              bg_color: 0x37474F
+              text_color: 0xFFFFFF
+              text_font: montserrat_32
+              radius: 14
+              shadow_width: 0
+              pressed:
+                bg_color: 0x607D8B
+            rows:
+              - buttons:
+                  - text: "1"
+                    on_click:
+                      - script.execute: { id: press_key, key: "1" }
+                  - text: "2"
+                    on_click:
+                      - script.execute: { id: press_key, key: "2" }
+                  - text: "3"
+                    on_click:
+                      - script.execute: { id: press_key, key: "3" }
+              - buttons:
+                  - text: "4"
+                    on_click:
+                      - script.execute: { id: press_key, key: "4" }
+                  - text: "5"
+                    on_click:
+                      - script.execute: { id: press_key, key: "5" }
+                  - text: "6"
+                    on_click:
+                      - script.execute: { id: press_key, key: "6" }
+              - buttons:
+                  - text: "7"
+                    on_click:
+                      - script.execute: { id: press_key, key: "7" }
+                  - text: "8"
+                    on_click:
+                      - script.execute: { id: press_key, key: "8" }
+                  - text: "9"
+                    on_click:
+                      - script.execute: { id: press_key, key: "9" }
+              - buttons:
+                  - text: "C"
+                    on_click:
+                      - script.execute: { id: press_key, key: "C" }
+                  - text: "0"
+                    on_click:
+                      - script.execute: { id: press_key, key: "0" }
+                  - text: "" # backspace
+                    on_click:
+                      - script.execute: { id: press_key, key: "<" }
+
+        # Arm / disarm buttons
+        - obj:
+            id: action_row
+            x: 10
+            y: 400
+            width: 460
+            height: 72
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            scrollable: false
+            layout:
+              type: flex
+              pad_column: 10
+              flex_flow: ROW
+              flex_align_main: CENTER
+              flex_align_cross: CENTER
+              flex_align_track: CENTER
+            widgets:
+              - button:
+                  id: btn_home
+                  height: 70
+                  flex_grow: 1
+                  bg_color: 0xE65100
+                  pressed:
+                    bg_color: 0xFF8F00
+                  widgets:
+                    - label:
+                        align: CENTER
+                        text: "  Home"
+                        text_font: montserrat_28
+                  on_click:
+                    - script.execute: { id: send_alarm_command, command: "arm_home" }
+              - button:
+                  id: btn_away
+                  height: 70
+                  flex_grow: 1
+                  bg_color: 0xC62828
+                  pressed:
+                    bg_color: 0xE53935
+                  widgets:
+                    - label:
+                        align: CENTER
+                        text: "Away"
+                        text_font: montserrat_28
+                  on_click:
+                    - script.execute: { id: send_alarm_command, command: "arm_away" }
+              - button:
+                  id: btn_disarm
+                  height: 70
+                  flex_grow: 1
+                  bg_color: 0x2E7D32
+                  pressed:
+                    bg_color: 0x43A047
+                  widgets:
+                    - label:
+                        align: CENTER
+                        text: "Disarm"
+                        text_font: montserrat_28
+                  on_click:
+                    - script.execute: { id: send_alarm_command, command: "disarm" }
