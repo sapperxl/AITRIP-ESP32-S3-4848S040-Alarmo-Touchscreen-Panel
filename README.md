@@ -111,4 +111,4 @@ Copy `alarm-panel-2.yaml` to a new file, change `name`, `friendly_name` and the 
 
 ## License
 
-<!-- Choose a license, e.g. MIT, and add a LICENSE file -->
+MIT License
